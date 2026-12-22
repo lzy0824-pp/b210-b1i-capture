@@ -3,7 +3,8 @@ import csv
 from datetime import datetime
 import hashlib
 import json
-import msvcrt
+import argparse
+import recorder_ui as ui
 import os
 from pathlib import Path
 import shutil
@@ -14,10 +15,9 @@ import time
 from rx_tools import devices, check, read, save
 
 BASE=Path(__file__).resolve().parent
-PACK=BASE.parent
 FS=8_000_000
 DEFAULT=Path.home()/'TunnelData_1214'
-TASK={'1':('CHECK',120),'2':('FIXED',480),'3':('WALK',900)}
+TASK={'1':'CHECK','2':'FIXED','3':'WALK'}
 KEYS={'CHECK':{'1':'静止就绪','2':'接收状态已核实'},
       'FIXED':{'1':'仅左已生效','2':'双开第一次已生效','3':'仅右已生效','4':'双开第二次已生效'},
       'WALK':{'1':'洞外出发','2':'进洞过洞口','3':'实际折返','4':'出洞过洞口','5':'返回起点','6':'经过附加米标'}}
@@ -85,89 +85,60 @@ def audit(folder):
     else:
         print('缺少设备对时锚点，无法将事件自动对齐 IQ。')
     expected=[v for k,v in KEYS[meta['mode']].items() if k!='6']
-    for label in expected:
-        print(label,'已记' if label in labels else '缺少，请在备注中写明')
-    if [label for label in labels if label in expected]!=expected:
-        print('里程事件或阶段次序未完全匹配，核对重复、漏记并填写事件补充。')
-    print('人工逐项核对“截图索引.csv”、模拟器配置、参考位置和实际事件。程序不评定截图内容或位置真值。')
+    marked=[label for label in labels if label in expected]
+    if marked and marked!=expected:
+        print('部分可选标记未记录或顺序不同。已保留实际按键记录。')
+    print('路线',meta.get('route',meta.get('point','未知')))
     return quality
 
 def watch(proc,folder,mode):
-    def copy_console():
-        with (folder/'console.log').open('w',encoding='utf-8') as log:
-            for line in proc.stdout:
-                print(line,end='',flush=True)
-                log.write(line)
-                log.flush()
-    thread=threading.Thread(target=copy_console)
-    thread.start()
-    try:
-        with (folder/'按键事件.csv').open('x',encoding='utf-8-sig',newline='') as f:
-            w=csv.writer(f)
-            w.writerow(['采集电脑本地时间含时区','电脑单调时钟ns','类型','事件'])
-            event(w,f,'程序','采集程序启动')
-            print('看到 valid 增长后按实际发生时刻标记；只按一个数字，不按回车。',KEYS[mode],flush=True)
-            while proc.poll() is None:
-                if msvcrt.kbhit():
-                    k=msvcrt.getwch()
-                    if k in KEYS[mode]:event(w,f,'人工',KEYS[mode][k])
-                time.sleep(.025)
-            event(w,f,'程序','采集程序退出')
-    finally:
-        if proc.poll() is None:proc.terminate()
-        proc.wait()
-        thread.join()
-    return proc.returncode
+    with (folder/'按键事件.csv').open('x',encoding='utf-8-sig',newline='') as f:
+        w=csv.writer(f)
+        w.writerow(['采集电脑本地时间含时区','电脑单调时钟ns','类型','事件'])
+        event(w,f,'程序','采集程序启动')
+        print('看到 valid 增长后可按数字标记事件，也可直接录完整趟。',KEYS[mode],flush=True)
 
-def record(choice):
+        def mark(key):
+            if key == 'S':
+                event(w,f,'控制','手动停止')
+            elif key in KEYS[mode]:
+                event(w,f,'人工',KEYS[mode][key])
+
+        result=ui.monitor(proc,folder,mark)
+        event(w,f,'程序','采集程序退出')
+        return result
+
+
+def record(choice,root=DEFAULT,seconds=0):
     uhd,serials=devices()
     serial=serials[0] if len(serials)==1 else ask('输入本轮 B210 序列号 '+str(serials))
     if serial not in serials:raise ValueError('序列号未匹配')
-    mode,default_sec=TASK[choice]
-    root=Path(ask('数据保存目录，请选本地 SSD',str(DEFAULT)).strip('"')).expanduser().resolve()
+    mode=TASK[choice]
+    root=root.expanduser().resolve()
     root.mkdir(parents=True,exist_ok=True)
-    seconds=int(ask('连续录制秒数，须能覆盖全部动作和前后静止时间',str(default_sec)))
-    if seconds<5:raise ValueError('时长至少 5 秒')
-    reserve=FS*4*(seconds+3+2*(seconds//10+1))+1_000_000_000
+    if seconds<0:raise ValueError('时长不能为负数')
+    reserve=ui.disk_reserve(FS,seconds)
     if shutil.disk_usage(root).free<reserve:raise ValueError(f'空间不足，本轮需预留 {reserve/1e9:.1f} GB')
-    if mode=='WALK':
-        print('从洞外约 100 m 开阔起点开始，同一份 IQ 连续走过洞口、折返、出洞、回到起点。')
-    if mode=='CHECK':
-        print('在洞外约 100 m 开阔点静止录 60–120 秒。冷启动诊断可另开一轮延长。')
-    operator=ask('记录人'); point=ask('起点或固定点编号'); chain=ask('实际接收链路和天线高度')
-    reference=None
-    source=ask('实际信号来源（天然星、模拟器、混合或未知）','未知')
-    if mode=='CHECK' and source=='天然星':
-        lat=ask('独立实测 WGS84 天线点纬度（度），无参考直接回车')
-        if lat:
-            from site_pvt import coordinates
-            lat,lon,h=coordinates(lat,ask('独立 WGS84 经度（度）'),ask('同基准椭球高 m；无可靠椭球高直接回车'))
-            evidence=ask('独立参考来源或文件编号')
-            if not evidence:raise ValueError('请填写参考来源，或下次留空纬度以仅记录定位数值。')
-            reference=dict(lat=lat,lon=lon,h=h,source=evidence)
-    state=ask('开始时物理支路状态；全程固定双开试录请填 双开，不能确认填 未知','未知')
-    if not all([operator,point,chain]):raise ValueError('记录人、点位和链路须填写；不清楚可写未知。')
+    print(f'{mode} | B1I | {ui.duration_label(seconds)} | 约 1.92 GB/分钟 | 保存到 {root}')
+    route=ui.ask_route(moving=(mode=='WALK'))
+    if not route:return
     name=datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'_'+mode
     folder=root/name
-    print(f'输出目录 {folder}\n时长 {seconds}s，原始 IQ 约 {seconds*.032:.2f} GB。')
-    if ask('准备好后输入 GO').upper()!='GO':return
+    print('输出目录',folder)
     folder.mkdir()
-    for template in (PACK/'现场表单').glob('*.csv'):shutil.copy2(template,folder/template.name)
-    for d in ['截图','模拟器导出','独立位置参考']:(folder/d).mkdir()
-    meta=dict(id=name,mode=mode,band='B1I',serial=serial,operator=operator,point=point,chain=chain,
-              package_version='1214-B1I-live',capture_source_sha256=sha(BASE/'capture_acceptance.py'),
-              signal_source=source,outdoor_reference=reference,
-              start_state=state,seconds=seconds,gain_db=60,digital_if_hz=1500000,host_start=now())
+    meta=dict(id=name,mode=mode,band='B1I',serial=serial,**route,
+              package_version='B1I-manual-stop',capture_source_sha256=sha(BASE/'capture_acceptance.py'),
+              recording_mode='timed' if seconds else 'manual',requested_seconds=seconds or None,
+              seconds=seconds,gain_db=60,digital_if_hz=1500000,host_start=now())
     save(folder/'field.json',meta)
     cmd=[sys.executable,'-X','utf8','-B','-u',str(BASE/'capture_acceptance.py'),'--uhd-bin',str(uhd),
          '--output',str(folder/'rx'),'--frequency','1559598000','--rate',str(FS),'--bandwidth','8000000',
          '--gain','60','--seconds',str(seconds),'--subdevice','A:A','--antenna','RX2','--wire-format','sc16',
-         '--full-file','raw.sc16','--serial',serial]
+         '--full-file','raw.sc16','--serial',serial,'--control-stdin']
     print(subprocess.list2cmdline(cmd),flush=True)
     save(folder/'command.json',cmd)
     live_results=[]
-    with subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
-                          text=True,encoding='utf-8',errors='replace') as proc:
+    with ui.start(cmd) as proc:
         def locate():
             try:
                 from site_pvt import survey
@@ -181,10 +152,13 @@ def record(choice):
         try:
             code=watch(proc,folder,mode)
         finally:
-            if worker:worker.join()
-    meta.update(host_end=now(),exit_code=code)
+            if worker:
+                if worker.is_alive():print('接收已结束，正在等待定位预览收尾，请勿关窗。',flush=True)
+                worker.join()
+    meta['host_end']=now()
+    ui.finish_meta(folder,meta,code)
     save(folder/'field.json',meta)
-    audit(folder)
+    if (folder/'rx/summary.json').is_file():audit(folder)
     if code:raise RuntimeError('采集未完整结束，请保留本轮。')
     auto_after_capture(folder, live_results[0] if live_results else None)
 
@@ -200,14 +174,20 @@ def location():
     return p
 
 def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--data',type=Path,default=DEFAULT)
+    parser.add_argument('--seconds',type=int,default=0,help='默认不限时，正整数为可选定时录制')
+    args=parser.parse_args()
+    if args.seconds<0:parser.error('--seconds 必须为非负整数')
+    print('录制方式',ui.duration_label(args.seconds),'保存目录',args.data)
     while True:
-        print('\n隧道 B1I 现场定位｜0 设备自检  1 洞外约100米定点定位（默认120秒）  2 定点开关  3 室外起步连续往返\n'
+        print('\n隧道 B1I 现场定位｜0 设备自检  1 洞外定点定位  2 定点开关  3 室外起步连续往返\n'
               '4 全程定位回放  5 封存一轮  6 校验副本  7 离场检查  8 重做写盘/捕获/双径检查  Q 退出')
         choice=input('输入序号 > ').strip().upper()
         try:
             if choice=='Q':return
             if choice=='0':print('识别结果',devices()[1])
-            elif choice in TASK:record(choice)
+            elif choice in TASK:record(choice,args.data,args.seconds)
             elif choice=='4':
                 from preview import replay
                 replay(location())

@@ -44,7 +44,7 @@ class SimulatedRadio:
             if self.gap and self.sample == 65536:
                 self.sample += self.gap
             self.offset = self.sample
-            count = min(a[2], total - self.sample)
+            count = min(a[2], total - self.sample) if total else a[2]
             self.sample += count
             if self.realtime:
                 due = self.start + self.sample / self.args.rate

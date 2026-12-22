@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
-from field import BANDS
+from field import BANDS, read, recording_band
 
 def main():
     p = argparse.ArgumentParser(description="对已知 PRN 的三个短窗做捕获抽查，请填写源侧确认的实际 PRN。")
@@ -21,7 +21,12 @@ def main():
     exe = str(Path(exe).resolve())
     if not re.fullmatch(r"[0-9]{1,2}(,[0-9]{1,2})*",args.prns) or not all(1<=int(n)<=63 for n in args.prns.split(",")):
         p.error("PRN 应为 1–63 之间的整数，可用英文逗号分隔。")
-    _, rate, _, offset = BANDS[args.band]
+    summary = iq.parent / "summary.json"
+    metadata = read(summary) if summary.is_file() else {}
+    freq, rate, bw, offset = recording_band(args.band, metadata)
+    if (abs(metadata.get('actual_rate',rate)-rate)>1 or abs(metadata.get('actual_freq',freq)-freq)>2):
+        p.error("该切片的频率或采样率与所选频点不符。请保留同一轮录音的 summary.json。")
+    print(f"抽检 {args.band} | {rate/1e6:g} MS/s | 带宽预设 {bw/1e6:g} MHz")
     if not iq.is_file() or iq.stat().st_size < rate*4*0.9: p.error("需要至少 0.9 秒的此频点 SC16 数据。")
     sig = {"B1I":"B1I", "B1C":"B1CP", "B2a":"B2AP"}[args.band]
     lines = []

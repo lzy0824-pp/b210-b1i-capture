@@ -8,6 +8,10 @@ import ctypes as c
 from datetime import datetime
 import json
 import os
+import shutil
+import signal
+import sys
+import threading
 from pathlib import Path
 import time
 
@@ -128,7 +132,40 @@ def excerpt_blocks(stream, segments, begin, end):
             pos += count
 
 
-def collect(args, uhd, stack, report, event):
+def disk_reserve(rate, duration=0, event_clips=0):
+    # Leave room for a pending queue, the next check, logs and deferred excerpts.
+    clips = duration // 10 + 1 if duration else event_clips
+    return 1_000_000_000 + round(4 * rate * (duration + 3 + 2 * clips))
+
+
+def stop_reader(pipe):
+    """Only the parent reads the keyboard and distributes event/stop keys."""
+    reason = []
+    if pipe:
+        def receive():
+            try:
+                key = os.read(sys.stdin.fileno(), 1)
+            except OSError:
+                key = b''
+            reason.append('manual' if key == b'S' else 'controller_closed')
+        threading.Thread(target=receive, daemon=True).start()
+    else:
+        import msvcrt
+        signal.signal(signal.SIGINT, lambda *_: reason.append('manual'))
+
+    def poll():
+        if not pipe and sys.stdin.isatty() and msvcrt.kbhit() and msvcrt.getwch().lower() == 's':
+            return 'manual'
+        return reason[0] if reason else None
+    return poll
+
+
+def collect(args, uhd, stack, report, event, poll_stop=None):
+    manual = args.seconds == 0
+    if args.seconds < 0 or (manual and (args.buffer_full or not args.full_file)):
+        raise ValueError("Manual capture requires a streaming raw IQ file")
+    report.update(recording_mode='manual' if manual else 'timed',
+                  requested_seconds=args.seconds or None, stop_reason='error')
     handle, size, real = c.c_void_p, c.c_size_t, c.c_double
     call = uhd.call
     device = uhd.handle(stack, "usrp", (c.c_char_p,),
@@ -191,7 +228,7 @@ def collect(args, uhd, stack, report, event):
                   device_query_span_ms=(host_after-host_before)/1e6)
     (args.output/'time_anchor.json').write_text(json.dumps(anchor, indent=2),encoding='utf-8')
     rate = report["actual_rate"]
-    expected = round(rate * args.seconds)
+    expected = None if manual else round(rate * args.seconds)
     one_second = round(rate)
     report.update(expected_samples=expected, device_start_second=start_seconds)
     chunk_size = 65536
@@ -200,13 +237,13 @@ def collect(args, uhd, stack, report, event):
     received, error, timestamp = size(), c.c_int(), c.c_bool()
     counts = Counter()
     ring = deque()
-    windows = [
-        ("start", 0, one_second, []),
-        ("middle", (expected - one_second) // 2, (expected + one_second) // 2, []),
-        ("end", expected - one_second, expected, []),
-    ]
-    if args.buffer_full:
-        windows = []
+    def excerpts(total):
+        width = min(one_second, total)
+        middle = (total - width) // 2
+        return [("start", 0, width, []), ("middle", middle, middle + width, []),
+                ("end", total - width, total, [])]
+
+    windows = [] if manual or args.buffer_full else excerpts(expected)
     cursor = valid = 0
     full_stream = stack.enter_context((args.output / args.full_file).open('xb')) if args.full_file else None
     deferred = full_stream is not None and full_memory is None
@@ -217,6 +254,8 @@ def collect(args, uhd, stack, report, event):
     next_event_clip = 0
     locked = True
     started = time.monotonic()
+    next_disk = last_progress = started
+    reason = "error"
     next_sensor = started + 2
     next_progress = started + 2
     call("rx_streamer_issue_stream_cmd", command_types, rx,
@@ -234,11 +273,32 @@ def collect(args, uhd, stack, report, event):
         event(kind, sample, **details)
         if not args.buffer_full and sample >= next_event_clip and len(pending) < 3:
             first = max(0, sample - one_second)
-            windows.append((f"event_{sample}", first, min(expected, sample + one_second), list(ring)))
+            end = sample + one_second
+            windows.append((f"event_{sample}", first, end if manual else min(expected, end), list(ring)))
             next_event_clip = sample + 10 * one_second
 
     try:
-        while cursor < expected and time.monotonic() < started + args.seconds + 6:
+        print("RX active. Press S to stop and save." if manual else f"RX timed: {args.seconds}s", flush=True)
+        while manual or cursor < expected:
+            now = time.monotonic()
+            if poll_stop is not None:
+                stop = poll_stop()
+                if stop:
+                    reason = stop
+                    break
+            if manual:
+                if now - last_progress >= 6:
+                    reason = "no_samples"
+                    break
+                if now >= next_disk:
+                    free = shutil.disk_usage(args.output).free
+                    if free <= disk_reserve(rate, event_clips=len(windows)):
+                        reason = "low_disk"
+                        break
+                    next_disk = now + 1
+            elif now >= started + args.seconds + 6:
+                reason = "timeout"
+                break
             call("rx_streamer_recv", (handle, c.POINTER(handle), size, c.POINTER(handle),
                                      real, c.c_bool, c.POINTER(size)),
                  rx, buffers, chunk_size, c.byref(md), 1.2, False, c.byref(received))
@@ -258,10 +318,11 @@ def collect(args, uhd, stack, report, event):
                 call("rx_metadata_time_spec", (handle, c.POINTER(c.c_int64), c.POINTER(real)),
                      md, c.byref(seconds), c.byref(fraction))
                 offset = round(((seconds.value - start_seconds) + fraction.value) * rate)
+                limit = offset + received.value if manual else expected
                 if offset > cursor:
-                    record("sample_gap", cursor, missing_samples=min(offset, expected) - cursor)
+                    record("sample_gap", cursor, missing_samples=min(offset, limit) - cursor)
                 first = max(cursor, offset)
-                last = min(expected, offset + received.value)
+                last = min(limit, offset + received.value)
                 if last > first:
                     iq = buffer[4 * (first - offset):4 * (last - offset)]
                     if full_stream is not None:
@@ -275,6 +336,7 @@ def collect(args, uhd, stack, report, event):
                             full_memory[full_memory_used:full_memory_used+len(iq)] = iq
                             full_memory_used += len(iq)
                     valid += last - first
+                    last_progress = time.monotonic()
                     if full_stream is None:
                         ring.append((first, iq))
                         while ring and ring[0][0] + len(ring[0][1]) // 4 <= last - one_second:
@@ -282,7 +344,7 @@ def collect(args, uhd, stack, report, event):
                         for _, begin, end, chunks in windows:
                             if first < end and last > begin:
                                 chunks.append((first, iq))
-                cursor = max(cursor, min(expected, offset + received.value))
+                cursor = max(cursor, last)
                 if not deferred:
                     for window in windows[:]:
                         if cursor >= window[2]:
@@ -299,25 +361,40 @@ def collect(args, uhd, stack, report, event):
                 next_sensor = now + 1
             if now >= next_progress:
                 peak = raw_writer.peak if raw_writer else 0
-                print(f"{cursor / rate:.1f}/{args.seconds} s, valid={valid}, queue_peak={peak}, events={dict(counts)}", flush=True)
+                mode = f" s | S = stop | {free/1e9:.1f} GB free" if manual else f"/{args.seconds} s"
+                print(f"{cursor / rate:.1f}{mode}, valid={valid}, queue_peak={peak}, events={dict(counts)}", flush=True)
                 next_progress = now + 5
+        else:
+            reason = "timer"
     finally:
-        report.update(observed_samples=cursor, valid_samples=valid, missing_samples=expected - valid,
-                      completeness_pct=100 * valid / expected, events=dict(counts),
-                      window_complete=cursor == expected)
-        call("rx_streamer_issue_stream_cmd", command_types, rx,
-             c.byref(StreamCommand(111, 0, True, 0, 0.0)))
+        # Only an explicit stop defines a successful open-ended window.
+        if manual:
+            expected = cursor
+            report["seconds"] = cursor / rate
+            windows = (excerpts(cursor) if cursor else []) + [
+                (name, begin, min(end, cursor), chunks)
+                for name, begin, end, chunks in windows if begin < cursor]
+        finished = reason == ("manual" if manual else "timer") and cursor == expected and valid > 0
+        report.update(stop_reason=reason, actual_seconds=cursor / rate, expected_samples=expected,
+                      observed_samples=cursor, valid_samples=valid, missing_samples=expected - valid,
+                      completeness_pct=100 * valid / expected if expected else 0, events=dict(counts),
+                      window_complete=False)
+        try:
+            call("rx_streamer_issue_stream_cmd", command_types, rx,
+                 c.byref(StreamCommand(111, 0, True, 0, 0.0)))
+        finally:
+            if deferred:
+                report["write_queue_peak_blocks"] = raw_writer.peak
+                raw_writer.finish()
+                if full_stream.tell() != 4 * valid:
+                    raise OSError("Raw IQ byte count does not match accepted samples")
         if full_memory is not None:
             print(f'RX stopped; writing {full_memory_used} buffered bytes', flush=True)
             full_stream.write(memoryview(full_memory)[:full_memory_used])
         if cursor < expected:
             event("unobserved_tail", cursor, missing_samples=expected - cursor)
         if deferred:
-            report["write_queue_peak_blocks"] = raw_writer.peak
-            raw_writer.finish()
-            if full_stream.tell() != 4 * valid:
-                raise OSError("Raw IQ byte count does not match accepted samples")
-            print("RX stopped; raw IQ flushed; extracting timestamped excerpts", flush=True)
+            print(f"RX stopped: {reason}; {cursor/rate:.6f}s, {4*valid} bytes flushed. Saving excerpts.", flush=True)
             with (args.output / args.full_file).open('rb') as raw:
                 for name, begin, end, _ in windows:
                     save_excerpt(args.output, name, excerpt_blocks(raw, segments, begin, end), begin, end)
@@ -327,6 +404,7 @@ def collect(args, uhd, stack, report, event):
                     submit(window)
         for future in pending:
             future.result()
+        report["window_complete"] = finished
 
 
 def main():
@@ -341,7 +419,11 @@ def main():
     parser.add_argument('--peak', type=float, help='UHD sc8 scaling fraction, greater than 0 and at most 1')
     parser.add_argument('--buffer-full', action='store_true', help='Buffer full IQ in RAM and write after RX stops; disables excerpts')
     parser.add_argument("--serial", required=True)
+    parser.add_argument("--control-stdin", action="store_true",
+                        help="Receive S from field console over a private pipe")
     args = parser.parse_args()
+    if args.seconds < 0 or (args.seconds == 0 and (not args.full_file or args.buffer_full)):
+        parser.error("Use --seconds 0 with --full-file and without --buffer-full for manual stop")
     if args.buffer_full and not args.full_file:
         parser.error('--buffer-full requires --full-file')
     if args.peak is not None and (args.wire_format != 'sc8' or not 0 < args.peak <= 1):
@@ -359,9 +441,11 @@ def main():
                        "logged_at": datetime.now().astimezone().isoformat(), **details}
                 print(json.dumps(row), file=stream)
 
-            collect(args, Uhd(args.uhd_bin), stack, report, event)
+            poll = stop_reader(args.control_stdin) if args.control_stdin or not args.seconds else None
+            collect(args, Uhd(args.uhd_bin), stack, report, event, poll)
         report["status"] = "complete" if report["window_complete"] else "incomplete"
     except (Exception, KeyboardInterrupt) as exc:
+        report.update(window_complete=False, status="failed")
         report["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         report["ended_at"] = datetime.now().astimezone().isoformat()

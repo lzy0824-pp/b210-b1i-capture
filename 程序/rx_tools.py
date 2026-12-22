@@ -1,5 +1,6 @@
 """Windows B210 receive-only field recorder. Python 3.8+, standard library."""
 import argparse
+from recorder_ui import check_window
 from array import array
 import csv
 from datetime import datetime
@@ -85,7 +86,7 @@ def check(folder):
     freq, rate, bw, _ = BANDS[meta["band"]]
     for name, ref, tolerance in (("freq",freq,2), ("rate",rate,1), ("bandwidth",bw,1000), ("gain",meta["gain_db"],0.6)):
         if abs(s.get("actual_"+name, -1e10) - ref) > tolerance: faults.append(name + " 实参与预设不一致")
-    if expected != round(rate*meta["seconds"]): faults.append("样本窗口长度与任务不符")
+    check_window(meta, s, rate, faults)
     if s.get("events"): warnings.append("有接收事件，回放时对照 events.jsonl")
     clip = count = 0
     energy = 0

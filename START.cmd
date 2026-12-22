@@ -8,7 +8,7 @@ if exist "程序\runtime\python.exe" set "PY=程序\runtime\python.exe"
 if not exist "程序\field1211.py" goto incomplete
 "%PY%" -B -X utf8 -c "import sys; assert sys.version_info >= (3,11); import numpy, scipy.optimize" || goto missing
 if not exist "程序\receiver\pocket_trk.exe" echo 未安装 PocketSDR，现场定位与导航回放不可用。IQ 录制可独立运行。
-"%PY%" -B -X utf8 -u "程序\field1211.py"
+"%PY%" -B -X utf8 -u "程序\field1211.py" %*
 set "rc=%errorlevel%"
 goto done
 :incomplete
