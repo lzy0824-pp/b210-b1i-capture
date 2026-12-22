@@ -1,0 +1,21 @@
+# Only source code, configuration, and blank field templates belong here.
+/*
+!/.gitignore
+!/.gitattributes
+!/START.cmd
+!/README.md
+!/requirements.txt
+!/程序/
+!/现场表单/
+/程序/*
+!/程序/*.py
+!/程序/b1i_codes.i8
+!/程序/receiver/
+/程序/receiver/*
+!/程序/receiver/b210.conf
+!/程序/receiver/LICENSE-PocketSDR.txt
+/现场表单/*
+!/现场表单/事件补充.csv
+!/现场表单/截图索引.csv
+!/现场表单/模拟器与链路配置.csv
+!/现场表单/路线与独立位置参考.csv
