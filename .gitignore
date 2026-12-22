@@ -19,3 +19,14 @@
 !/现场表单/截图索引.csv
 !/现场表单/模拟器与链路配置.csv
 !/现场表单/路线与独立位置参考.csv
+!/tri-band/
+/tri-band/*
+!/tri-band/START.cmd
+!/tri-band/field.py
+!/tri-band/capture_acceptance.py
+!/tri-band/prn_check.py
+!/tri-band/selftest.py
+!/tri-band/00_先读我.txt
+!/tri-band/01_现场操作手册.txt
+!/tri-band/三工况采集记录_待填.csv
+!/tri-band/点位与事件.csv
